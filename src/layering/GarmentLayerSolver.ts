@@ -29,12 +29,12 @@ export const LAYER_COVERAGE_ATTRIBUTE = 'avatarCovered';
 
 const MIN_SKIN_CLEARANCE = 0.0025;
 const MIN_LAYER_CLEARANCE = 0.005;
-const MAX_OUTER_INFLATE = 0.018;
-const LAYER_SEARCH_RADIUS = 0.03;
+const MAX_OUTER_INFLATE = 0.024;
+const LAYER_SEARCH_RADIUS = 0.06;
 const COVERAGE_INSIDE = 0.02;
 const COVERAGE_REACH = 0.025;
-const INNER_COVERAGE_INSIDE = 0.006;
-const INNER_COVERAGE_REACH = 0.022;
+const INNER_COVERAGE_INSIDE = 0.022;
+const INNER_COVERAGE_REACH = 0.035;
 const COVERAGE_SAME_FACING = 0.25;
 
 const LAYER_COMPRESS_TARGET = 'layer.compress';
@@ -314,6 +314,7 @@ function markCoveredVertices(
   outerIndex: SpatialMeshIndex | undefined,
   protectedMask?: Uint8Array,
   erodeBoundary = false,
+  bodyIndex?: SpatialMeshIndex,
 ): number {
   const attr = ensureCoverageAttribute(target);
   const covered = attr.array as Float32Array;
@@ -329,6 +330,8 @@ function markCoveredVertices(
   const p = new Vector3();
   const n = new Vector3();
   const origin = new Vector3();
+  const skinOut = new Vector3();
+  const bary: [number, number, number] = [0, 0, 0];
   const inside = erodeBoundary ? INNER_COVERAGE_INSIDE : COVERAGE_INSIDE;
   const reach = erodeBoundary ? INNER_COVERAGE_REACH : COVERAGE_REACH;
   const probeLength = inside + reach;
@@ -337,11 +340,28 @@ function markCoveredVertices(
     if (protectedMask?.[i]) continue;
     p.set(positions[i * 3] ?? 0, positions[i * 3 + 1] ?? 0, positions[i * 3 + 2] ?? 0);
     n.set(normals[i * 3] ?? 0, normals[i * 3 + 1] ?? 1, normals[i * 3 + 2] ?? 0);
-    if (n.lengthSq() < 1e-12) continue;
-    n.normalize();
-    origin.copy(p).addScaledVector(n, -inside);
-    if (outerIndex.rayHitsFrontFacing(origin, n, probeLength, COVERAGE_SAME_FACING)) {
-      covered[i] = 1;
+    if (n.lengthSq() >= 1e-12) {
+      n.normalize();
+      origin.copy(p).addScaledVector(n, -inside);
+      if (outerIndex.rayHitsFrontFacing(origin, n, probeLength, COVERAGE_SAME_FACING)) {
+        covered[i] = 1;
+        continue;
+      }
+    }
+    // Fallback for cylindrical trim/ropes/buckles/pleats whose local vertex normal faces sideways:
+    // probe along the body-outward direction so inner protrusions behind an outer coat are hidden too.
+    if (erodeBoundary && bodyIndex) {
+      const skinHit = bodyIndex.closest(p, bary, 0.12);
+      if (skinHit.triangle >= 0) {
+        skinOut.subVectors(p, skinHit.closestPoint);
+        if (skinOut.lengthSq() > 1e-10) {
+          skinOut.normalize();
+          origin.copy(p).addScaledVector(skinOut, -inside);
+          if (outerIndex.rayHitsFrontFacing(origin, skinOut, probeLength, COVERAGE_SAME_FACING)) {
+            covered[i] = 1;
+          }
+        }
+      }
     }
   }
 
@@ -390,6 +410,7 @@ export function computeLayerCoverage(
     exposedBodyVertices(avatar.bodyMesh),
   );
 
+  const bodyIndex = SpatialMeshIndex.fromAvatarBody(avatar, { includeMorph: nonLayerMorph });
   const garmentCoveredVertices: Record<string, number> = {};
   for (const entry of entries) {
     const higherMeshes = entries
@@ -400,7 +421,7 @@ export function computeLayerCoverage(
       : undefined;
     let totalCovered = 0;
     for (const mesh of entry.meshes) {
-      totalCovered += markCoveredVertices(mesh, higherIndex, undefined, true);
+      totalCovered += markCoveredVertices(mesh, higherIndex, undefined, true, bodyIndex);
     }
     garmentCoveredVertices[entry.item.instanceId] = totalCovered;
   }
@@ -675,6 +696,8 @@ export function solveGarmentLayers(
   const bary: [number, number, number] = [0, 0, 0];
 
   // 2. Pass 1: Compress inner layers under strictly higher-rank outer layers (clamped above skin).
+  const skinOut = new Vector3();
+  const pushDir = new Vector3();
   for (let i = 0; i < entries.length - 1; i++) {
     const innerEntry = entries[i]!;
     const outerMeshes = entries
@@ -702,30 +725,38 @@ export function solveGarmentLayers(
         if (outerHit.triangle < 0) continue;
 
         outerIndex.triangleNormal(outerHit.triangle, bary, outerN);
-        if (outerN.dot(innerN) <= 0.1) continue;
+        const skinHit = bodyIndex ? bodyIndex.closest(p, bary, 0.12) : undefined;
+        const normalAligned = outerN.dot(innerN) > 0.1;
+        let sameBodySide = false;
+        if (!normalAligned && skinHit && skinHit.triangle >= 0) {
+          skinOut.subVectors(p, skinHit.closestPoint);
+          if (skinOut.lengthSq() > 1e-10) {
+            skinOut.normalize();
+            sameBodySide = outerN.dot(skinOut) > 0.35;
+          }
+        }
+        if (!normalAligned && !sameBodySide) continue;
 
         // Positive signedClearance means `p` sits inside `outer` along `-outerN`.
         const signedClearance = deltaVec.subVectors(outerHit.closestPoint, p).dot(outerN);
         if (signedClearance >= MIN_LAYER_CLEARANCE) continue;
 
         let push = MIN_LAYER_CLEARANCE - signedClearance;
-        if (bodyIndex) {
-          const skinHit = bodyIndex.closest(p, bary, 0.08);
-          if (skinHit.triangle >= 0) {
-            const room = Math.max(0, skinHit.distance - MIN_SKIN_CLEARANCE);
-            push = Math.min(push, room);
-          }
+        if (skinHit && skinHit.triangle >= 0) {
+          const room = Math.max(0, skinHit.distance - MIN_SKIN_CLEARANCE);
+          push = Math.min(push, room);
         }
         if (push <= 1e-5) continue;
 
-        bindDelta[v * 3] = -innerN.x * push;
-        bindDelta[v * 3 + 1] = -innerN.y * push;
-        bindDelta[v * 3 + 2] = -innerN.z * push;
+        pushDir.copy(normalAligned ? innerN : outerN);
+        bindDelta[v * 3] = -pushDir.x * push;
+        bindDelta[v * 3 + 1] = -pushDir.y * push;
+        bindDelta[v * 3 + 2] = -pushDir.z * push;
         moved = true;
       }
 
       if (!moved) continue;
-      commitSmoothedBindDelta(mesh, LAYER_COMPRESS_TARGET, bindDelta, 3, 0.45);
+      commitSmoothedBindDelta(mesh, LAYER_COMPRESS_TARGET, bindDelta, 2, 0.35);
       adjusted.add(innerEntry.item.instanceId);
     }
   }
