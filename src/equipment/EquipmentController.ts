@@ -41,6 +41,35 @@ export interface EquipOptions {
 }
 
 /**
+ * Returns the versioned family keys a body family accepts wearables from:
+ * its own key, plus its `wearableFamily` key when declared.
+ */
+export function getCompatibleFamilyKeys(
+  family: Pick<AvatarFamilyDefinition, 'id' | 'version' | 'wearableFamily'>,
+): string[] {
+  const ownKey = versionedKey(family);
+  if (!family.wearableFamily) return [ownKey];
+  const wearableKey = versionedKey(family.wearableFamily);
+  return wearableKey === ownKey ? [ownKey] : [ownKey, wearableKey];
+}
+
+/**
+ * Checks whether an item definition is compatible with a given avatar family,
+ * matching either the family's own versioned ID or its `wearableFamily`, plus
+ * the item's optional rig requirement.
+ */
+export function isItemCompatibleWithFamily(
+  item: Pick<AvatarItemDefinition, 'compatibility'>,
+  family: Pick<AvatarFamilyDefinition, 'id' | 'version' | 'rig' | 'wearableFamily'>,
+): boolean {
+  if (item.compatibility.rig && versionedKey(item.compatibility.rig) !== versionedKey(family.rig)) {
+    return false;
+  }
+  const accepted = new Set(getCompatibleFamilyKeys(family));
+  return item.compatibility.families.some((candidate) => accepted.has(versionedKey(candidate)));
+}
+
+/**
  * Removes and releases skinned meshes an item's `meshNodes` did not select.
  * Geometry and materials still referenced by a selected mesh are left alone,
  * because a custom loader may share them across meshes.
@@ -108,6 +137,20 @@ export class EquipmentController {
 
   list(): EquippedAvatarItem[] {
     return [...this.equipped.values()];
+  }
+
+  /**
+   * Returns whether an item (by `VersionedId` or definition) is compatible
+   * with this avatar's family (including its `wearableFamily`) and rig.
+   */
+  isCompatible(item: VersionedId | AvatarItemDefinition): boolean {
+    const definition = 'compatibility' in item ? item : this.registry.getItem(item);
+    if (!definition) return false;
+    if (definition.compatibility.rig && versionedKey(definition.compatibility.rig) !== versionedKey(this.family.rig)) {
+      return false;
+    }
+    const accepted = this.acceptedFamilyKeys();
+    return definition.compatibility.families.some((family) => accepted.has(versionedKey(family)));
   }
 
   /**
@@ -307,10 +350,29 @@ export class EquipmentController {
     });
   }
 
+  private acceptedFamilyKeys(): Set<string> {
+    const accepted = new Set(getCompatibleFamilyKeys(this.family));
+    let cursor = this.family.wearableFamily;
+    while (cursor) {
+      const key = versionedKey(cursor);
+      accepted.add(key);
+      const resolved = this.registry.getFamily(cursor);
+      if (!resolved?.wearableFamily || accepted.has(versionedKey(resolved.wearableFamily))) break;
+      cursor = resolved.wearableFamily;
+    }
+    return accepted;
+  }
+
   private assertCompatible(definition: AvatarItemDefinition): void {
     const familyKey = versionedKey(this.family);
-    const compatible = definition.compatibility.families.some((family) => versionedKey(family) === familyKey);
-    if (!compatible) throw new Error(`Item ${versionedKey(definition)} is not compatible with family ${familyKey}`);
+    const accepted = this.acceptedFamilyKeys();
+    const compatible = definition.compatibility.families.some((family) => accepted.has(versionedKey(family)));
+    if (!compatible) {
+      const wearableNote = this.family.wearableFamily
+        ? ` (or wearableFamily ${versionedKey(this.family.wearableFamily)})`
+        : '';
+      throw new Error(`Item ${versionedKey(definition)} is not compatible with family ${familyKey}${wearableNote}`);
+    }
     if (definition.compatibility.rig && versionedKey(definition.compatibility.rig) !== versionedKey(this.family.rig)) {
       throw new Error(`Item ${versionedKey(definition)} requires an incompatible rig`);
     }

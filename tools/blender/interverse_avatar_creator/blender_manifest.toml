@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+
+id = "interverse_avatar_creator"
+version = "1.0.0"
+name = "Interverse Avatar Creator"
+tagline = "Author, validate, and export Interverse Avatar Studio assets"
+maintainer = "Interverse"
+type = "add-on"
+
+blender_version_min = "5.0.0"
+
+license = [
+  "SPDX:MIT",
+]
+
+tags = ["Import-Export", "Rigging", "Mesh", "3D View"]
+
+[permissions]
+files = "Load Studio rigs and export GLB packs, masks, and thumbnails"

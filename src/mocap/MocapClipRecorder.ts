@@ -1,17 +1,34 @@
 import {
   AnimationClip,
+  type KeyframeTrack,
   Quaternion,
   QuaternionKeyframeTrack,
+  VectorKeyframeTrack,
 } from 'three';
+import {
+  computeMocapFrameLocalTransforms,
+  type MocapRigBindPose,
+} from './MocapRigBinding.js';
+import type { MocapRootHints } from './PoseLandmarkSolver.js';
 
 export interface RecordedMocapFrame {
   time: number;
   boneRotations: Record<string, [number, number, number, number]>;
+  /** Optional root/bone position deltas `[dx, dy, dz]` (e.g. `'hips'` in normalized leg-height units). */
+  bonePositions?: Record<string, [number, number, number]>;
   faceChannels?: Record<string, number>;
+  /** Coordinate space of `boneRotations`. `'world-canonical'` for v2 frames; omitted/`'legacy-local'` for v1. */
+  coordinateSpace?: 'world-canonical' | 'legacy-local';
+  /** Optional transient 2D cues consumed by `postProcessMocapFrames` and stripped during quantization. */
+  rootHints?: MocapRootHints;
 }
 
 export interface SavedMocapClipData {
   version: 1;
+  /** Optional retargeting schema version (`2` = world-canonical rig-aware frames; omitted/`1` = legacy v1). */
+  schemaVersion?: 1 | 2;
+  /** Optional clip-level coordinate space hint (`'world-canonical'` or `'legacy-local'`). */
+  coordinateSpace?: 'world-canonical' | 'legacy-local';
   id: string;
   name: string;
   createdAt: number;
@@ -23,7 +40,19 @@ export interface SavedMocapClipData {
 
 export interface BuildMocapClipOptions {
   name?: string;
+  /**
+   * True bind pose captured via `captureMocapBindPose(rig, root)`.
+   * Enables top-down world-canonical retargeting (handling A-pose, `-90° Y` hips,
+   * parent rotation compensation, finger palmar curl axes, and hips root translation).
+   */
+  bindPose?: MocapRigBindPose;
+  /** Explicit coordinate space override (`'world-canonical'` or `'legacy-local'`). Auto-detected when omitted. */
+  coordinateSpace?: 'world-canonical' | 'legacy-local';
+  /** Include root `hips` `VectorKeyframeTrack` when `bonePositions['hips']` is present. Default `true`. */
+  includeRootPosition?: boolean;
+  /** Legacy bone ID -> `Bone.name` map (fallback when `bindPose` is omitted). */
   boneNameMap?: Readonly<Record<string, string>>;
+  /** Legacy bone ID -> rest local `Quaternion` map (fallback when `bindPose` is omitted). */
   restBoneQuaternions?: Readonly<Record<string, Quaternion>>;
 }
 
@@ -33,18 +62,41 @@ function roundDecimals(value: number, factor: number): number {
 
 /**
  * Quantizes recorded mocap frames cleanly for compact IndexedDB/JSON persistence
- * while dropping negligible (`<= 0.005`) face channel residuals.
+ * while re-normalizing quaternions, preserving `bonePositions` & `coordinateSpace`,
+ * stripping transient `rootHints`, and dropping negligible (`<= 0.005`) face residuals.
  */
 export function quantizeMocapFrames(frames: readonly RecordedMocapFrame[]): RecordedMocapFrame[] {
+  const qTemp = new Quaternion();
   return frames.map((frame) => {
     const boneRotations: Record<string, [number, number, number, number]> = {};
     for (const [boneId, quat] of Object.entries(frame.boneRotations)) {
+      qTemp.set(quat[0], quat[1], quat[2], quat[3]);
+      if (qTemp.lengthSq() > 1e-10) qTemp.normalize();
+      else qTemp.identity();
       boneRotations[boneId] = [
-        roundDecimals(quat[0], 1e4),
-        roundDecimals(quat[1], 1e4),
-        roundDecimals(quat[2], 1e4),
-        roundDecimals(quat[3], 1e4),
+        roundDecimals(qTemp.x, 1e4),
+        roundDecimals(qTemp.y, 1e4),
+        roundDecimals(qTemp.z, 1e4),
+        roundDecimals(qTemp.w, 1e4),
       ];
+    }
+    let bonePositions: Record<string, [number, number, number]> | undefined;
+    if (frame.bonePositions) {
+      const cleanedPos: Record<string, [number, number, number]> = {};
+      for (const [boneId, pos] of Object.entries(frame.bonePositions)) {
+        if (
+          Number.isFinite(pos[0])
+          && Number.isFinite(pos[1])
+          && Number.isFinite(pos[2])
+        ) {
+          cleanedPos[boneId] = [
+            roundDecimals(pos[0], 1e4),
+            roundDecimals(pos[1], 1e4),
+            roundDecimals(pos[2], 1e4),
+          ];
+        }
+      }
+      if (Object.keys(cleanedPos).length > 0) bonePositions = cleanedPos;
     }
     let faceChannels: Record<string, number> | undefined;
     if (frame.faceChannels) {
@@ -59,13 +111,17 @@ export function quantizeMocapFrames(frames: readonly RecordedMocapFrame[]): Reco
     return {
       time: Math.max(0, roundDecimals(frame.time, 1e4)),
       boneRotations,
+      ...(bonePositions ? { bonePositions } : {}),
       ...(faceChannels ? { faceChannels } : {}),
+      ...(frame.coordinateSpace ? { coordinateSpace: frame.coordinateSpace } : {}),
     };
   });
 }
 
 /**
  * Validates and normalizes an unknown JSON/IndexedDB record into a `SavedMocapClipData`.
+ * Preserves v2 `schemaVersion`, `coordinateSpace`, and `bonePositions` while staying
+ * fully backward-compatible with legacy v1 clips.
  */
 export function parseSavedMocapClip(raw: unknown): SavedMocapClipData | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -93,6 +149,11 @@ export function parseSavedMocapClip(raw: unknown): SavedMocapClipData | undefine
     return undefined;
   }
 
+  const clipSchemaVersion = obj['schemaVersion'] === 2 ? 2 : obj['schemaVersion'] === 1 ? 1 : undefined;
+  const clipCoordSpace = obj['coordinateSpace'] === 'world-canonical' || obj['coordinateSpace'] === 'legacy-local'
+    ? obj['coordinateSpace']
+    : undefined;
+
   const parsedFrames: RecordedMocapFrame[] = [];
   for (const item of rawFrames) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
@@ -111,6 +172,20 @@ export function parseSavedMocapClip(raw: unknown): SavedMocapClipData | undefine
         boneRotations[boneId] = [x, y, z, w];
       }
     }
+    let bonePositions: Record<string, [number, number, number]> | undefined;
+    if (f['bonePositions'] && typeof f['bonePositions'] === 'object' && !Array.isArray(f['bonePositions'])) {
+      bonePositions = {};
+      for (const [boneId, tuple] of Object.entries(f['bonePositions'] as Record<string, unknown>)) {
+        if (!Array.isArray(tuple) || tuple.length !== 3) continue;
+        const x = Number(tuple[0]);
+        const y = Number(tuple[1]);
+        const z = Number(tuple[2]);
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+          bonePositions[boneId] = [x, y, z];
+        }
+      }
+      if (Object.keys(bonePositions).length === 0) bonePositions = undefined;
+    }
     let faceChannels: Record<string, number> | undefined;
     if (f['faceChannels'] && typeof f['faceChannels'] === 'object' && !Array.isArray(f['faceChannels'])) {
       faceChannels = {};
@@ -120,10 +195,16 @@ export function parseSavedMocapClip(raw: unknown): SavedMocapClipData | undefine
         }
       }
     }
+    const frameCoordSpace = f['coordinateSpace'] === 'world-canonical' || f['coordinateSpace'] === 'legacy-local'
+      ? f['coordinateSpace']
+      : clipCoordSpace;
+
     parsedFrames.push({
       time: f['time'],
       boneRotations,
+      ...(bonePositions ? { bonePositions } : {}),
       ...(faceChannels && Object.keys(faceChannels).length > 0 ? { faceChannels } : {}),
+      ...(frameCoordSpace ? { coordinateSpace: frameCoordSpace } : {}),
     });
   }
 
@@ -132,6 +213,8 @@ export function parseSavedMocapClip(raw: unknown): SavedMocapClipData | undefine
   const duration = quantized.length > 0 ? quantized[quantized.length - 1]!.time : 0;
   return {
     version: 1,
+    ...(clipSchemaVersion ? { schemaVersion: clipSchemaVersion } : {}),
+    ...(clipCoordSpace ? { coordinateSpace: clipCoordSpace } : {}),
     id,
     name,
     createdAt,
@@ -143,8 +226,11 @@ export function parseSavedMocapClip(raw: unknown): SavedMocapClipData | undefine
 }
 
 /**
- * Builds a Three.js `AnimationClip` from recorded mocap frames by composing delta
- * rotations onto `restBoneQuaternions` and mapping semantic IDs via `boneNameMap`.
+ * Builds a Three.js `AnimationClip` from recorded mocap frames.
+ *
+ * When `options.bindPose` is provided, converts frames top-down into local bone quaternions
+ * (and optional `hips.position` `VectorKeyframeTrack`) using the avatar's true bind pose,
+ * enforcing quaternion hemisphere continuity across consecutive keyframes.
  */
 export function buildAnimationClipFromFrames(
   frames: readonly RecordedMocapFrame[],
@@ -155,6 +241,72 @@ export function buildAnimationClipFromFrames(
     return new AnimationClip(clipName, 0, []);
   }
 
+  const tracks: KeyframeTrack[] = [];
+  const duration = frames[frames.length - 1]!.time;
+
+  if (options.bindPose) {
+    const bindPose = options.bindPose;
+    const includeRootPosition = options.includeRootPosition ?? true;
+    const rotTimes = new Map<string, number[]>();
+    const rotValues = new Map<string, number[]>();
+    const prevQuats = new Map<string, Quaternion>();
+    const posTimes: number[] = [];
+    const posValues: number[] = [];
+
+    for (const frame of frames) {
+      const { localQuaternions, hipsLocalPosition } = computeMocapFrameLocalTransforms(
+        bindPose,
+        frame,
+        {
+          coordinateSpace: options.coordinateSpace,
+          applyRootPosition: includeRootPosition,
+          resetMissingToRest: false,
+        },
+      );
+
+      for (const [boneId, q] of localQuaternions.entries()) {
+        const prev = prevQuats.get(boneId);
+        const aligned = q.clone().normalize();
+        if (prev && prev.dot(aligned) < 0) {
+          aligned.set(-aligned.x, -aligned.y, -aligned.z, -aligned.w);
+        }
+        prevQuats.set(boneId, aligned);
+
+        let tArr = rotTimes.get(boneId);
+        let vArr = rotValues.get(boneId);
+        if (!tArr || !vArr) {
+          tArr = [];
+          vArr = [];
+          rotTimes.set(boneId, tArr);
+          rotValues.set(boneId, vArr);
+        }
+        tArr.push(frame.time);
+        vArr.push(aligned.x, aligned.y, aligned.z, aligned.w);
+      }
+
+      if (includeRootPosition && hipsLocalPosition && frame.bonePositions?.['hips']) {
+        posTimes.push(frame.time);
+        posValues.push(hipsLocalPosition.x, hipsLocalPosition.y, hipsLocalPosition.z);
+      }
+    }
+
+    for (const [boneId, times] of rotTimes.entries()) {
+      const targetName = options.boneNameMap?.[boneId] ?? bindPose.boneNameMap[boneId] ?? boneId;
+      const values = rotValues.get(boneId)!;
+      if (times.length > 0) {
+        tracks.push(new QuaternionKeyframeTrack(`${targetName}.quaternion`, times, values));
+      }
+    }
+
+    if (posTimes.length > 0) {
+      const hipsTarget = options.boneNameMap?.['hips'] ?? bindPose.boneNameMap['hips'] ?? 'hips';
+      tracks.push(new VectorKeyframeTrack(`${hipsTarget}.position`, posTimes, posValues));
+    }
+
+    return new AnimationClip(clipName, duration, tracks);
+  }
+
+  // Legacy path when no `bindPose` is provided: compose delta onto `restBoneQuaternions` with hemisphere continuity.
   const boneIds = new Set<string>();
   for (const frame of frames) {
     for (const boneId of Object.keys(frame.boneRotations)) {
@@ -162,15 +314,16 @@ export function buildAnimationClipFromFrames(
     }
   }
 
-  const tracks: QuaternionKeyframeTrack[] = [];
   const deltaQ = new Quaternion();
   const composedQ = new Quaternion();
+  const prevQ = new Quaternion();
 
   for (const boneId of boneIds) {
     const targetName = options.boneNameMap?.[boneId] ?? boneId;
     const restQ = options.restBoneQuaternions?.[boneId];
     const times: number[] = [];
     const values: number[] = [];
+    let hasPrev = false;
 
     for (const frame of frames) {
       const tuple = frame.boneRotations[boneId];
@@ -182,6 +335,11 @@ export function buildAnimationClipFromFrames(
       } else {
         composedQ.copy(deltaQ);
       }
+      if (hasPrev && prevQ.dot(composedQ) < 0) {
+        composedQ.set(-composedQ.x, -composedQ.y, -composedQ.z, -composedQ.w);
+      }
+      prevQ.copy(composedQ);
+      hasPrev = true;
       values.push(composedQ.x, composedQ.y, composedQ.z, composedQ.w);
     }
 
@@ -190,7 +348,6 @@ export function buildAnimationClipFromFrames(
     }
   }
 
-  const duration = frames[frames.length - 1]!.time;
   return new AnimationClip(clipName, duration, tracks);
 }
 
@@ -236,6 +393,103 @@ export function sampleMocapFaceChannelsAt(
   return out;
 }
 
+/**
+ * Samples and interpolates a full `RecordedMocapFrame` (`boneRotations` via shortest-arc SLERP,
+ * `bonePositions` via LERP, and `faceChannels` via LERP) at `timeSec`.
+ *
+ * When a bone is present in only one bracketing keyframe (occlusion boundary), uses the
+ * available keyframe instead of dropping the bone.
+ */
+export function sampleMocapFrameAt(
+  frames: readonly RecordedMocapFrame[],
+  timeSec: number,
+  loop = true,
+): RecordedMocapFrame | undefined {
+  if (frames.length === 0) return undefined;
+  const duration = frames[frames.length - 1]!.time;
+  let t = Number.isFinite(timeSec) ? Math.max(0, timeSec) : 0;
+  if (duration > 1e-5) {
+    t = loop ? t % duration : Math.min(duration, t);
+  } else {
+    t = 0;
+  }
+
+  let lo = 0;
+  let hi = frames.length - 1;
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1;
+    if (frames[mid]!.time <= t) lo = mid;
+    else hi = mid;
+  }
+
+  const fA = frames[lo]!;
+  const fB = frames[hi]!;
+  const span = fB.time - fA.time;
+  const alpha = span > 1e-5 ? Math.max(0, Math.min(1, (t - fA.time) / span)) : 0;
+
+  const boneRotations: Record<string, [number, number, number, number]> = {};
+  const qA = new Quaternion();
+  const qB = new Quaternion();
+  const qOut = new Quaternion();
+  const rotKeys = new Set<string>([
+    ...Object.keys(fA.boneRotations),
+    ...Object.keys(fB.boneRotations),
+  ]);
+  for (const boneId of rotKeys) {
+    const rA = fA.boneRotations[boneId];
+    const rB = fB.boneRotations[boneId];
+    if (rA && rB && alpha > 1e-4 && alpha < 1 - 1e-4) {
+      qA.set(rA[0], rA[1], rA[2], rA[3]).normalize();
+      qB.set(rB[0], rB[1], rB[2], rB[3]).normalize();
+      if (qA.dot(qB) < 0) qB.set(-qB.x, -qB.y, -qB.z, -qB.w);
+      qOut.slerpQuaternions(qA, qB, alpha).normalize();
+      boneRotations[boneId] = [qOut.x, qOut.y, qOut.z, qOut.w];
+    } else if (rA && (!rB || alpha <= 0.5)) {
+      qA.set(rA[0], rA[1], rA[2], rA[3]).normalize();
+      boneRotations[boneId] = [qA.x, qA.y, qA.z, qA.w];
+    } else if (rB) {
+      qB.set(rB[0], rB[1], rB[2], rB[3]).normalize();
+      boneRotations[boneId] = [qB.x, qB.y, qB.z, qB.w];
+    }
+  }
+
+  let bonePositions: Record<string, [number, number, number]> | undefined;
+  if (fA.bonePositions || fB.bonePositions) {
+    const posA = fA.bonePositions ?? {};
+    const posB = fB.bonePositions ?? {};
+    const posKeys = new Set<string>([...Object.keys(posA), ...Object.keys(posB)]);
+    if (posKeys.size > 0) {
+      bonePositions = {};
+      for (const boneId of posKeys) {
+        const pA = posA[boneId];
+        const pB = posB[boneId];
+        if (pA && pB) {
+          bonePositions[boneId] = [
+            pA[0] + (pB[0] - pA[0]) * alpha,
+            pA[1] + (pB[1] - pA[1]) * alpha,
+            pA[2] + (pB[2] - pA[2]) * alpha,
+          ];
+        } else if (pA) {
+          bonePositions[boneId] = [pA[0], pA[1], pA[2]];
+        } else if (pB) {
+          bonePositions[boneId] = [pB[0], pB[1], pB[2]];
+        }
+      }
+    }
+  }
+
+  const faceChannels = sampleMocapFaceChannelsAt(frames, t, loop);
+  const coordinateSpace = fA.coordinateSpace ?? fB.coordinateSpace;
+
+  return {
+    time: t,
+    boneRotations,
+    ...(bonePositions ? { bonePositions } : {}),
+    ...(Object.keys(faceChannels).length > 0 ? { faceChannels } : {}),
+    ...(coordinateSpace ? { coordinateSpace } : {}),
+  };
+}
+
 export interface MocapClipRecorderOptions {
   /** Target capture frame rate in Hz. Default `30`. */
   fps?: number;
@@ -244,8 +498,8 @@ export interface MocapClipRecorderOptions {
 }
 
 /**
- * Samples real-time mocap delta bone rotations into a portable Three.js
- * `AnimationClip` compatible with Mixamo / `GLTFExporter` playback.
+ * Samples real-time mocap bone orientations, optional root positions, and face channels
+ * into portable `RecordedMocapFrame` arrays and Three.js `AnimationClip`s.
  */
 export class MocapClipRecorder {
   private readonly minStep: number;
@@ -298,7 +552,9 @@ export class MocapClipRecorder {
     return this.frames.map((frame) => ({
       time: frame.time,
       boneRotations: { ...frame.boneRotations },
+      ...(frame.bonePositions ? { bonePositions: { ...frame.bonePositions } } : {}),
       ...(frame.faceChannels ? { faceChannels: { ...frame.faceChannels } } : {}),
+      ...(frame.coordinateSpace ? { coordinateSpace: frame.coordinateSpace } : {}),
     }));
   }
 
@@ -310,6 +566,8 @@ export class MocapClipRecorder {
     timestampSeconds: number,
     boneRotations: Readonly<Record<string, [number, number, number, number]>>,
     faceChannels?: Readonly<Record<string, number>>,
+    bonePositions?: Readonly<Record<string, [number, number, number]>>,
+    coordinateSpace?: 'world-canonical' | 'legacy-local',
   ): boolean {
     if (!this.recording || !Number.isFinite(timestampSeconds)) return false;
     if (this.startTimestamp < 0) this.startTimestamp = timestampSeconds;
@@ -328,9 +586,18 @@ export class MocapClipRecorder {
     for (const [boneId, quat] of Object.entries(boneRotations)) {
       copiedRotations[boneId] = [quat[0], quat[1], quat[2], quat[3]];
     }
+    let copiedPositions: Record<string, [number, number, number]> | undefined;
+    if (bonePositions && Object.keys(bonePositions).length > 0) {
+      copiedPositions = {};
+      for (const [boneId, pos] of Object.entries(bonePositions)) {
+        copiedPositions[boneId] = [pos[0], pos[1], pos[2]];
+      }
+    }
     const frame: RecordedMocapFrame = {
       time: Number(elapsed.toFixed(4)),
       boneRotations: copiedRotations,
+      ...(copiedPositions ? { bonePositions: copiedPositions } : {}),
+      ...(coordinateSpace ? { coordinateSpace } : {}),
     };
     if (faceChannels && Object.keys(faceChannels).length > 0) {
       frame.faceChannels = { ...faceChannels };
@@ -340,9 +607,7 @@ export class MocapClipRecorder {
   }
 
   /**
-   * Builds a Three.js `AnimationClip` by composing recorded delta rotations onto
-   * optional `restBoneQuaternions` and mapping semantic bone IDs through
-   * `boneNameMap` (e.g. `arm.upper.left` -> `mixamorigLeftArm`).
+   * Builds a Three.js `AnimationClip` from the recorded frames.
    */
   toAnimationClip(options: BuildMocapClipOptions = {}): AnimationClip {
     return buildAnimationClipFromFrames(this.frames, options);

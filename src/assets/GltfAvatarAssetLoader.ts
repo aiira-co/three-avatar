@@ -1,4 +1,4 @@
-import { type BufferGeometry, LoadingManager, Material, Mesh, Object3D, type Texture } from 'three';
+import { type BufferGeometry, Cache, LoadingManager, Material, Mesh, Object3D, type Texture } from 'three';
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 import type { VersionedId } from '../format/types.js';
@@ -20,7 +20,13 @@ function disposeOwned(root: Object3D): void {
   });
 }
 
-function disposeGltfTemplate(gltf: GLTF): void {
+interface GltfTemplateResources {
+  geometries: Set<BufferGeometry>;
+  materials: Set<Material>;
+  textures: Set<Texture>;
+}
+
+function collectGltfTemplateResources(gltf: GLTF): GltfTemplateResources {
   const geometries = new Set<BufferGeometry>();
   const materials = new Set<Material>();
   const textures = new Set<Texture>();
@@ -46,15 +52,36 @@ function disposeGltfTemplate(gltf: GLTF): void {
       }
     });
   }
-  for (const texture of textures) texture.dispose();
-  for (const material of materials) material.dispose();
-  for (const geometry of geometries) geometry.dispose();
+  return { geometries, materials, textures };
+}
+
+interface ManagedGltfEntry {
+  readonly promise: Promise<GLTF>;
+  resources?: GltfTemplateResources;
+  waiters: number;
+  liveClones: number;
+  evicted: boolean;
+  shellDisposed: boolean;
+  texturesDisposed: boolean;
+}
+
+function releaseManagedEntry(entry: ManagedGltfEntry): void {
+  if (!entry.evicted || !entry.resources) return;
+  if (entry.waiters === 0 && !entry.shellDisposed) {
+    entry.shellDisposed = true;
+    for (const material of entry.resources.materials) material.dispose();
+    for (const geometry of entry.resources.geometries) geometry.dispose();
+  }
+  if (entry.waiters === 0 && entry.liveClones === 0 && !entry.texturesDisposed) {
+    entry.texturesDisposed = true;
+    for (const texture of entry.resources.textures) texture.dispose();
+  }
 }
 
 export class GltfAvatarAssetLoader implements AvatarAssetLoader {
   private readonly loader: GLTFLoader;
-  private readonly cache = new Map<string, Promise<GLTF>>();
-  private readonly resolved = new Map<string, GLTF>();
+  private readonly cache = new Map<string, ManagedGltfEntry>();
+  private readonly uris = new Map<string, string>();
 
   constructor(
     private readonly registry: AvatarAssetRegistry,
@@ -67,47 +94,130 @@ export class GltfAvatarAssetLoader implements AvatarAssetLoader {
     if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     const definition = this.registry.requireAsset(ref);
     const key = versionedKey(ref);
-    let pending = this.cache.get(key);
-    if (!pending) {
+    if (this.uris.has(key) && this.uris.get(key) !== definition.uri) {
+      this.evictKey(key);
+    }
+
+    let entry = this.cache.get(key);
+    if (!entry) {
       const request = this.loader.loadAsync(definition.uri);
-      pending = request;
-      this.cache.set(key, request);
+      const created: ManagedGltfEntry = {
+        promise: request,
+        waiters: 0,
+        liveClones: 0,
+        evicted: false,
+        shellDisposed: false,
+        texturesDisposed: false,
+      };
+      entry = created;
+      this.cache.set(key, created);
+      this.uris.set(key, definition.uri);
       request.then(
         (gltf) => {
-          if (this.cache.get(key) === request) {
-            this.resolved.set(key, gltf);
-          } else {
-            disposeGltfTemplate(gltf);
-          }
+          created.resources = collectGltfTemplateResources(gltf);
+          releaseManagedEntry(created);
         },
         () => {
-          if (this.cache.get(key) === request) {
+          if (this.cache.get(key) === created) {
             this.cache.delete(key);
+            this.uris.delete(key);
           }
         },
       );
     }
 
-    const gltf = await pending;
-    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    entry.waiters += 1;
+    try {
+      const gltf = await entry.promise;
+      if (!entry.resources) {
+        entry.resources = collectGltfTemplateResources(gltf);
+      }
+      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 
-    const root = cloneSkeleton(gltf.scene);
-    root.traverse((object) => {
-      const mesh = object as Mesh;
-      if (!mesh.isMesh) return;
-      mesh.geometry = mesh.geometry.clone();
-      mesh.material = cloneMaterial(mesh.material);
-    });
+      const root = cloneSkeleton(gltf.scene);
+      root.traverse((object) => {
+        const mesh = object as Mesh;
+        if (!mesh.isMesh) return;
+        mesh.geometry = mesh.geometry.clone();
+        mesh.material = cloneMaterial(mesh.material);
+      });
 
-    return { root, dispose: () => disposeOwned(root) };
+      entry.liveClones += 1;
+      let cloneDisposed = false;
+      const ownedEntry = entry;
+      return {
+        root,
+        dispose: () => {
+          if (cloneDisposed) return;
+          cloneDisposed = true;
+          disposeOwned(root);
+          ownedEntry.liveClones = Math.max(0, ownedEntry.liveClones - 1);
+          releaseManagedEntry(ownedEntry);
+        },
+      };
+    } finally {
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      releaseManagedEntry(entry);
+    }
+  }
+
+  /**
+   * Evicts cached GLTF templates/buffers matching a URI, versioned asset key
+   * (`"id@version"`), or `VersionedId`. When omitted, evicts all cached entries.
+   *
+   * Shared GPU textures remain alive while any previously loaded clone is still
+   * mounted, and are disposed automatically once the last live clone is disposed.
+   */
+  evict(uriOrAssetKey?: string | VersionedId): void {
+    if (uriOrAssetKey === undefined) {
+      this.clearCache();
+      return;
+    }
+
+    if (typeof uriOrAssetKey !== 'string') {
+      this.evictKey(versionedKey(uriOrAssetKey));
+      return;
+    }
+
+    const keysToEvict = new Set<string>();
+    if (this.cache.has(uriOrAssetKey) || this.uris.has(uriOrAssetKey)) {
+      keysToEvict.add(uriOrAssetKey);
+    }
+    for (const [key, uri] of this.uris.entries()) {
+      if (uri === uriOrAssetKey) keysToEvict.add(key);
+    }
+
+    Cache.remove(uriOrAssetKey);
+    for (const key of keysToEvict) {
+      this.evictKey(key);
+    }
   }
 
   clearCache(): void {
-    const templates = [...this.resolved.values()];
-    this.resolved.clear();
+    const entries = [...this.cache.values()];
+    const trackedUris = [...this.uris.values()];
     this.cache.clear();
-    for (const gltf of templates) {
-      disposeGltfTemplate(gltf);
+    this.uris.clear();
+    for (const uri of trackedUris) {
+      Cache.remove(uri);
+    }
+    for (const entry of entries) {
+      entry.evicted = true;
+      releaseManagedEntry(entry);
+    }
+  }
+
+  private evictKey(key: string): void {
+    const uri = this.uris.get(key);
+    if (uri !== undefined) {
+      Cache.remove(uri);
+      this.uris.delete(key);
+    }
+    const entry = this.cache.get(key);
+    if (entry) {
+      this.cache.delete(key);
+      entry.evicted = true;
+      releaseManagedEntry(entry);
     }
   }
 }

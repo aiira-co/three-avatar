@@ -130,6 +130,22 @@ export interface AvatarFamilyDefinition extends VersionedId {
    * `AvatarStateV1` that names the old one.
    */
   supersedes?: VersionedId[];
+  /**
+   * Optional canonical family whose wearables this family can equip directly
+   * (e.g. morphed base body variants that share topology and rest bind pose
+   * with a base family).
+   */
+  wearableFamily?: VersionedId;
+  /**
+   * Optional canonical base body slug this family derives from (e.g. `"male"`
+   * or `"female"`).
+   */
+  baseSlug?: string;
+  /**
+   * Optional data-driven body profile metadata (fit tables, landmarks, skull
+   * metrics, gender/chest labels) consumed by host applications.
+   */
+  profile?: Record<string, unknown>;
   body: {
     asset: VersionedId;
     meshNode: string;

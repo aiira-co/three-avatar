@@ -63,7 +63,20 @@ export class OneEuroFilter {
       return value;
     }
 
-    const dt = Math.max(1e-4, Math.min(0.25, timestampSeconds - this.lastTimestamp));
+    const rawDt = timestampSeconds - this.lastTimestamp;
+    if (!Number.isFinite(rawDt) || rawDt <= 0) {
+      // Duplicate or non-monotonic timestamp: hold previous value instead of blowing up derivative.
+      return this.xPrev;
+    }
+    if (rawDt > 0.5) {
+      // Long occlusion/pause gap: re-seed cleanly to avoid derivative spike on re-entry.
+      this.xPrev = value;
+      this.dxPrev = 0;
+      this.lastTimestamp = timestampSeconds;
+      return value;
+    }
+
+    const dt = Math.max(1e-4, Math.min(0.25, rawDt));
     this.lastTimestamp = timestampSeconds;
 
     const aD = smoothingFactor(dt, this.dCutoff);
@@ -115,6 +128,15 @@ export class QuaternionOneEuroFilter {
   }
 
   filter(input: Quaternion, timestampSeconds: number, out = new Quaternion()): Quaternion {
+    if (
+      !Number.isFinite(input.x)
+      || !Number.isFinite(input.y)
+      || !Number.isFinite(input.z)
+      || !Number.isFinite(input.w)
+    ) {
+      return out.copy(this.qPrev);
+    }
+
     this.target.copy(input).normalize();
     if (!this.initialized) {
       this.initialized = true;
@@ -129,7 +151,20 @@ export class QuaternionOneEuroFilter {
       this.target.set(-this.target.x, -this.target.y, -this.target.z, -this.target.w);
     }
 
-    const dt = Math.max(1e-4, Math.min(0.25, timestampSeconds - this.lastTimestamp));
+    const rawDt = timestampSeconds - this.lastTimestamp;
+    if (!Number.isFinite(rawDt) || rawDt <= 0) {
+      // Duplicate or non-monotonic timestamp: hold previous orientation cleanly.
+      return out.copy(this.qPrev);
+    }
+    if (rawDt > 0.5) {
+      // Long occlusion/pause gap: re-seed velocity so re-acquisition does not spike cutoff.
+      this.speedPrev = 0;
+      this.lastTimestamp = timestampSeconds;
+      this.qPrev.slerp(this.target, 0.35).normalize();
+      return out.copy(this.qPrev);
+    }
+
+    const dt = Math.max(1e-4, Math.min(0.25, rawDt));
     this.lastTimestamp = timestampSeconds;
 
     const angle = this.qPrev.angleTo(this.target);
@@ -147,6 +182,9 @@ export class QuaternionOneEuroFilter {
 
 /**
  * Per-channel 1-Euro filter bank for expression morphs (`0..1`) and scalar tracks.
+ *
+ * Channels omitted on a frame smoothly decay toward `0` and are pruned once negligible
+ * (`<= 0.005`), eliminating stale `xPrev` / `lastTimestamp` re-entry spikes.
  */
 export class ChannelMapOneEuroFilter {
   private readonly filters = new Map<string, OneEuroFilter>();
@@ -178,7 +216,10 @@ export class ChannelMapOneEuroFilter {
 
   filterMap(channels: Readonly<Record<string, number>>, timestampSeconds: number): Record<string, number> {
     const out: Record<string, number> = {};
+    const seen = new Set<string>();
+
     for (const [key, val] of Object.entries(channels)) {
+      seen.add(key);
       let filter = this.filters.get(key);
       if (!filter) {
         filter = new OneEuroFilter({
@@ -188,8 +229,25 @@ export class ChannelMapOneEuroFilter {
         });
         this.filters.set(key, filter);
       }
-      out[key] = filter.filter(val, timestampSeconds);
+      const filtered = filter.filter(val, timestampSeconds);
+      if (filtered > 0.005) {
+        out[key] = filtered;
+      } else {
+        this.filters.delete(key);
+      }
     }
+
+    // Smoothly decay absent channels toward 0 and prune once inactive so re-entry starts clean.
+    for (const [key, filter] of this.filters.entries()) {
+      if (seen.has(key)) continue;
+      const decayed = filter.filter(0, timestampSeconds);
+      if (decayed > 0.005) {
+        out[key] = decayed;
+      } else {
+        this.filters.delete(key);
+      }
+    }
+
     return out;
   }
 }

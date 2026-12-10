@@ -254,6 +254,15 @@ export function validateFamilyDefinition(family: AvatarFamilyDefinition): void {
       throw new AvatarValidationError(`family.supersedes[${index}]`, 'a family cannot supersede itself');
     }
   }
+  if (family.wearableFamily !== undefined) {
+    parseVersionedId(family.wearableFamily, 'family.wearableFamily');
+  }
+  if (family.baseSlug !== undefined) {
+    requireString(family.baseSlug, 'family.baseSlug');
+  }
+  if (family.profile !== undefined) {
+    requireRecord(family.profile, 'family.profile');
+  }
 
   const regionIds = new Set<string>();
   for (const region of family.body.regions) {

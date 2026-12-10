@@ -6,15 +6,29 @@ export type FingerDigit = 'thumb' | 'index' | 'middle' | 'ring' | 'pinky';
 export type FingerJointIndex = 1 | 2 | 3;
 export type HandFingerBoneId = `hand.${HandSide}.${FingerDigit}.${FingerJointIndex}`;
 
+/**
+ * How `MediaPipeHandDetection.handedness` was determined:
+ * - `'mediapipe-selfie'` (default): raw MediaPipe `HandLandmarker` output, which assumes a
+ *   horizontally mirrored selfie camera (so on unmirrored third-person video MediaPipe labels
+ *   the subject's anatomical left hand `'Right'` and right hand `'Left'`).
+ * - `'anatomical'`: true anatomical side of the subject (e.g., determined from Pose `LM_LEFT_WRIST`
+ *   / `LM_RIGHT_WRIST` wrist cropping).
+ */
+export type HandednessConvention = 'mediapipe-selfie' | 'anatomical';
+
 export interface MediaPipeHandDetection {
   landmarks: readonly NormalizedLandmark[];
   worldLandmarks?: readonly NormalizedLandmark[];
   handedness: 'Left' | 'Right' | string;
+  /** Optional explicit true anatomical side of the subject (overrides `handedness` convention). */
+  anatomicalSide?: HandSide;
+  /** Optional flag indicating `handedness` is already true anatomical side (not MediaPipe selfie-inverted). */
+  handednessIsAnatomical?: boolean;
   score?: number;
 }
 
 export interface HandSolveOptions {
-  /** Flip horizontal X / swap left & right hands (selfie webcam preview). Default `true`. */
+  /** Flip horizontal X / mirror avatar left & right (selfie webcam preview). Default `true`. */
   mirrored?: boolean;
   /** Minimum handedness detection confidence required to drive finger bones. Default `0.3`. */
   minConfidence?: number;
@@ -22,6 +36,11 @@ export interface HandSolveOptions {
   curlScale?: number;
   /** Multiplier applied to MCP spread angles (`0..1.5`). Default `1`. */
   spreadScale?: number;
+  /**
+   * Default handedness convention when a detection does not specify `anatomicalSide` or
+   * `handednessIsAnatomical`. Default `'mediapipe-selfie'`.
+   */
+  handednessConvention?: HandednessConvention;
 }
 
 export interface SingleHandSolvedPose {
@@ -31,7 +50,12 @@ export interface SingleHandSolvedPose {
 }
 
 export interface MocapSolvedHands {
-  /** Delta local rotations `[x, y, z, w]` keyed by `hand.<side>.<digit>.<1|2|3>` semantic IDs. */
+  /**
+   * Canonical finger-space delta rotations `[x, y, z, w]` keyed by `hand.<side>.<digit>.<1|2|3>`
+   * (`+X` = palmar flexion, `+Z` = palm-plane spread). When applied via `applyMocapFrameToAvatar`
+   * / `buildAnimationClipFromFrames` with `MocapRigBindPose`, these are conjugated into each
+   * rig's measured palmar curl axis so both left and right hands curl palmarly on any rig.
+   */
   boneRotations: Record<string, [number, number, number, number]>;
   /** Avatar hand sides solved in this frame. */
   trackedHands: HandSide[];
@@ -118,7 +142,7 @@ const FINGER_CHAINS: readonly { digit: Exclude<FingerDigit, 'thumb'>; indices: r
   { digit: 'pinky', indices: [LM_PINKY_MCP, 18, 19, 20] },
 ];
 
-// Anatomical limits (radians) matched to Mixamo local finger axes (+X curl/flexion, Z spread/splay)
+// Anatomical limits (radians) in canonical finger axes (+X palmar curl/flexion, +Z palm-normal spread)
 const FINGER_LIMITS = {
   mcpCurlMin: -0.25,
   mcpCurlMax: 1.48,
@@ -142,19 +166,41 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function landmarkToHandVec(lm: NormalizedLandmark, mirrored: boolean): Vector3 {
+  // MediaPipe image/world hand landmarks: +x right, +y down, +z away from camera (negative toward camera).
+  // Negating y and z produces a right-handed frame (+X viewer right, +Y up, +Z toward camera).
+  // When mirrored=true, negating x reflects an anatomical right hand into an avatar left hand (and vice versa).
   const x = mirrored ? -(lm.x - 0.5) : lm.x - 0.5;
   const y = -(lm.y - 0.5);
   const z = -lm.z;
   return new Vector3(x, y, z);
 }
 
-function resolveAvatarSide(handedness: string, mirrored: boolean): HandSide {
-  const normalized = handedness.trim().toLowerCase();
-  const isLeft = normalized.startsWith('l');
-  if (mirrored) {
-    return isLeft ? 'right' : 'left';
+function resolveAvatarSide(
+  handedness: string,
+  mirrored: boolean,
+  convention: HandednessConvention,
+  anatomicalSide?: HandSide,
+): HandSide {
+  // Step 1: determine the subject's true anatomical hand side.
+  let subjectSide: HandSide;
+  if (anatomicalSide) {
+    subjectSide = anatomicalSide;
+  } else {
+    const isLabelLeft = handedness.trim().toLowerCase().startsWith('l');
+    if (convention === 'anatomical') {
+      subjectSide = isLabelLeft ? 'left' : 'right';
+    } else {
+      // MediaPipe HandLandmarker assumes a mirrored selfie image:
+      // label 'Right' corresponds to the subject's anatomical LEFT hand, and 'Left' to anatomical RIGHT.
+      subjectSide = isLabelLeft ? 'right' : 'left';
+    }
   }
-  return isLeft ? 'left' : 'right';
+
+  // Step 2: map subject's anatomical hand to avatar side (swapping only when mirroring).
+  if (mirrored) {
+    return subjectSide === 'left' ? 'right' : 'left';
+  }
+  return subjectSide;
 }
 
 function signedAngleAroundAxis(a: Vector3, b: Vector3, axis: Vector3): number {
@@ -171,17 +217,20 @@ function quatTupleFromEuler(rx: number, ry: number, rz: number): [number, number
 
 /**
  * Solves a single 21-point MediaPipe `HandLandmarker` hand into anatomically clamped
- * Mixamo local delta quaternions (`hand.<side>.<digit>.<1..3>`).
+ * canonical finger delta quaternions (`hand.<side>.<digit>.<1..3>`).
  */
 export function solveSingleHandLandmarksToRig(
   landmarks: readonly NormalizedLandmark[],
   handedness: string,
-  options: HandSolveOptions = {},
+  options: HandSolveOptions & { anatomicalSide?: HandSide; handednessIsAnatomical?: boolean } = {},
 ): SingleHandSolvedPose {
   const mirrored = options.mirrored ?? true;
   const curlScale = Number.isFinite(options.curlScale) ? clamp(options.curlScale ?? 1, 0.25, 1.5) : 1;
   const spreadScale = Number.isFinite(options.spreadScale) ? clamp(options.spreadScale ?? 1, 0, 1.5) : 1;
-  const side = resolveAvatarSide(handedness, mirrored);
+  const convention: HandednessConvention = options.handednessIsAnatomical
+    ? 'anatomical'
+    : (options.handednessConvention ?? 'mediapipe-selfie');
+  const side = resolveAvatarSide(handedness, mirrored, convention, options.anatomicalSide);
   const boneRotations: Record<string, [number, number, number, number]> = {};
 
   if (landmarks.length < 21) {
@@ -206,11 +255,14 @@ export function solveSingleHandLandmarksToRig(
   }
   rawAcross.normalize();
 
-  // Palm normal always points out of the palmar surface (flexion direction),
-  // invariant under 3D hand rotation and consistent across mirrored/unmirrored modes.
+  // Universal right-handed geometric invariant for the solved avatar side in solver space:
+  // Because mirrored=true reflects x (det = -1) AND swaps left <-> right, the reflected
+  // hand has the exact chirality of the target avatar `side` in BOTH mirrored and unmirrored modes:
+  //   avatar left hand:  palmForward x (indexMcp - pinkyMcp) points out of the palmar surface.
+  //   avatar right hand: (indexMcp - pinkyMcp) x palmForward points out of the palmar surface.
   const palmNormal = side === 'left'
-    ? new Vector3().crossVectors(rawAcross, palmForward)
-    : new Vector3().crossVectors(palmForward, rawAcross);
+    ? new Vector3().crossVectors(palmForward, rawAcross)
+    : new Vector3().crossVectors(rawAcross, palmForward);
   if (palmNormal.lengthSq() < 1e-8) {
     return { side, boneRotations, confidence: 0 };
   }
@@ -218,9 +270,11 @@ export function solveSingleHandLandmarksToRig(
 
   // Orthonormal flexion axis: positive rotation around flexAxis swings palmForward -> palmNormal.
   const flexAxis = new Vector3().crossVectors(palmForward, palmNormal).normalize();
-  // Direction across the knuckles pointing from pinky toward thumb.
-  const palmThumbDir = side === 'left' ? flexAxis.clone() : flexAxis.clone().negate();
-  const spreadSign = side === 'left' ? -1 : 1;
+  // Direction across the knuckles pointing from pinky toward thumb/index.
+  const palmThumbDir = side === 'left' ? flexAxis.clone().negate() : flexAxis.clone();
+  // In canonical finger space (X=flexAxis, Y=palmForward, Z=palmNormal), +rz around +Z swings
+  // +Y toward -X; for left hand -X is palmThumbDir (+1), for right hand +X is palmThumbDir (-1).
+  const spreadSign = side === 'left' ? 1 : -1;
 
   // Solve index, middle, ring, pinky
   for (const { digit, indices } of FINGER_CHAINS) {
@@ -331,8 +385,8 @@ export function solveSingleHandLandmarksToRig(
 }
 
 /**
- * Solves 0..2 MediaPipe `HandLandmarker` detections into Mixamo finger-bone local
- * delta quaternions (`hand.<left|right>.<thumb|index|middle|ring|pinky>.<1|2|3>`).
+ * Solves 0..2 MediaPipe `HandLandmarker` detections into canonical finger-bone delta
+ * quaternions (`hand.<left|right>.<thumb|index|middle|ring|pinky>.<1|2|3>`).
  */
 export function solveHandLandmarksToRig(
   hands: readonly MediaPipeHandDetection[],
@@ -351,7 +405,11 @@ export function solveHandLandmarksToRig(
       : hand.landmarks;
     if (!sourceLandmarks || sourceLandmarks.length < 21) continue;
 
-    const solved = solveSingleHandLandmarksToRig(sourceLandmarks, hand.handedness, options);
+    const solved = solveSingleHandLandmarksToRig(sourceLandmarks, hand.handedness, {
+      ...options,
+      anatomicalSide: hand.anatomicalSide,
+      handednessIsAnatomical: hand.handednessIsAnatomical,
+    });
     if (Object.keys(solved.boneRotations).length === 0) continue;
 
     Object.assign(boneRotations, solved.boneRotations);

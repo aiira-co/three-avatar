@@ -8,4 +8,5 @@ export interface LoadedAvatarAsset {
 
 export interface AvatarAssetLoader {
   load(ref: VersionedId, signal?: AbortSignal): Promise<LoadedAvatarAsset>;
+  evict?(uriOrAssetKey?: string | VersionedId): void;
 }
