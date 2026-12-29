@@ -253,6 +253,26 @@ test('equipment occupancy replaces conflicts and recomputes body coverage', asyn
   avatar.dispose();
 });
 
+test('a concealed item stays worn but is out of sight and covers nothing', async () => {
+  const runtime = new AvatarRuntime(createRegistry(), new TestLoader());
+  const avatar = await runtime.create({ family: refs.family });
+  const armor = await avatar.equipment.equip(refs.armor, { instanceId: 'armor' });
+  const covered = [...avatar.bodyVisibility.hiddenRegions];
+  assert.ok(covered.length > 0);
+
+  assert.equal(avatar.equipment.setConcealed(['armor']), true);
+  assert.equal(avatar.equipment.setConcealed(['armor']), false, 'nothing new');
+  assert.equal(armor.root.visible, false);
+  assert.equal(armor.concealed, true);
+  assert.deepEqual([...avatar.bodyVisibility.hiddenRegions], []);
+  assert.deepEqual(avatar.serialize().equipment.map((entry) => entry.instanceId), ['armor']);
+
+  assert.equal(avatar.equipment.setConcealed([]), true);
+  assert.equal(armor.root.visible, true);
+  assert.deepEqual([...avatar.bodyVisibility.hiddenRegions], covered);
+  avatar.dispose();
+});
+
 test('socket accessories attach to semantic bones and occlude named surfaces', async () => {
   const runtime = new AvatarRuntime(createRegistry(), new TestLoader());
   const avatar = await runtime.create({ family: refs.family });

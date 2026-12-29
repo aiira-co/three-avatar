@@ -1,4 +1,4 @@
-import { Group, Object3D, Quaternion, Vector3 } from 'three';
+import { Group, Matrix4, Object3D, Quaternion, Vector3 } from 'three';
 import type { AvatarSocketDefinition, SerializableTransform } from '../format/types.js';
 import type { AvatarRig } from './AvatarRig.js';
 
@@ -20,7 +20,14 @@ export class AvatarSocketController {
       const socket = new Group();
       socket.name = `AvatarSocket:${definition.id}`;
       applyTransform(socket, definition);
-      rig.requireBone(definition.bone).add(socket);
+      const bone = rig.requireBone(definition.bone);
+      if (definition.space === 'body') {
+        rig.root.updateWorldMatrix(true, true);
+        const bodyToBone = new Matrix4().copy(bone.matrixWorld).invert().multiply(rig.root.matrixWorld);
+        socket.updateMatrix();
+        socket.matrix.premultiply(bodyToBone).decompose(socket.position, socket.quaternion, socket.scale);
+      }
+      bone.add(socket);
       this.sockets.set(definition.id, socket);
     }
   }

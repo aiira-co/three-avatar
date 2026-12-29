@@ -1,6 +1,7 @@
 import {
   BufferAttribute,
   Float32BufferAttribute,
+  InterleavedBufferAttribute,
   Matrix3,
   Matrix4,
   Mesh,
@@ -10,9 +11,8 @@ import {
 import type { AvatarInstance } from '../runtime/AvatarInstance.js';
 
 const CELL = 0.012;
-const OFFSET = 1024;
-const cellKey = (ix: number, iy: number, iz: number): number =>
-  ((ix + OFFSET) * 2048 + (iy + OFFSET)) * 2048 + (iz + OFFSET);
+/** A person's bounds hold some 0.5 million cells; a mesh far larger than that is kept sparse. */
+const MAX_DENSE_CELLS = 4_000_000;
 
 export interface WeldedAdjacency {
   readonly weld: Int32Array;
@@ -192,7 +192,17 @@ export function evaluateMeshBindNormals(mesh: SkinnedMesh): Float32Array {
  * layers without modifying mesh topology.
  */
 export class SpatialMeshIndex {
-  private readonly cells = new Map<number, number[]>();
+  /** The occupied cells' extent; a query looks no further. */
+  private minX = 0;
+  private minY = 0;
+  private minZ = 0;
+  private sizeX = 0;
+  private sizeY = 0;
+  private sizeZ = 0;
+  /** Cell to its triangles (`items` from `starts[cell]` to `starts[cell + 1]`); a mesh too large for it uses `cells`. */
+  private starts: Uint32Array | undefined;
+  private items: Uint32Array | undefined;
+  private cells: Map<number, number[]> | undefined;
   private readonly stamps: Uint32Array;
   private query = 0;
   private readonly scratch = new Vector3();
@@ -208,6 +218,13 @@ export class SpatialMeshIndex {
     this.triangleCount = Math.floor(triangles.length / 3);
     this.stamps = new Uint32Array(this.triangleCount);
 
+    const ranges = new Int32Array(this.triangleCount * 6);
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let z0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    let z1 = -Infinity;
     for (let t = 0; t < this.triangleCount; t++) {
       let minX = Infinity;
       let minY = Infinity;
@@ -229,26 +246,53 @@ export class SpatialMeshIndex {
         if (z > maxZ) maxZ = z;
       }
 
-      const x0 = Math.floor(minX / CELL);
-      const x1 = Math.floor(maxX / CELL);
-      const y0 = Math.floor(minY / CELL);
-      const y1 = Math.floor(maxY / CELL);
-      const z0 = Math.floor(minZ / CELL);
-      const z1 = Math.floor(maxZ / CELL);
+      const o = t * 6;
+      x0 = Math.min(x0, ranges[o] = Math.floor(minX / CELL));
+      y0 = Math.min(y0, ranges[o + 1] = Math.floor(minY / CELL));
+      z0 = Math.min(z0, ranges[o + 2] = Math.floor(minZ / CELL));
+      x1 = Math.max(x1, ranges[o + 3] = Math.floor(maxX / CELL));
+      y1 = Math.max(y1, ranges[o + 4] = Math.floor(maxY / CELL));
+      z1 = Math.max(z1, ranges[o + 5] = Math.floor(maxZ / CELL));
+    }
+    if (this.triangleCount === 0) return;
+    this.minX = x0;
+    this.minY = y0;
+    this.minZ = z0;
+    this.sizeX = x1 - x0 + 1;
+    this.sizeY = y1 - y0 + 1;
+    this.sizeZ = z1 - z0 + 1;
 
-      for (let ix = x0; ix <= x1; ix++) {
-        for (let iy = y0; iy <= y1; iy++) {
-          for (let iz = z0; iz <= z1; iz++) {
-            const key = cellKey(ix, iy, iz);
-            let bucket = this.cells.get(key);
-            if (!bucket) {
-              bucket = [];
-              this.cells.set(key, bucket);
+    const cellCount = this.sizeX * this.sizeY * this.sizeZ;
+    const dense = cellCount <= MAX_DENSE_CELLS;
+    const starts = dense ? new Uint32Array(cellCount + 1) : undefined;
+    const cells = dense ? undefined : new Map<number, number[]>();
+    const forEachCell = (visit: (cell: number, triangle: number) => void): void => {
+      for (let t = 0; t < this.triangleCount; t++) {
+        const o = t * 6;
+        for (let ix = ranges[o]!; ix <= ranges[o + 3]!; ix++) {
+          for (let iy = ranges[o + 1]!; iy <= ranges[o + 4]!; iy++) {
+            for (let iz = ranges[o + 2]!; iz <= ranges[o + 5]!; iz++) {
+              visit(((ix - x0) * this.sizeY + (iy - y0)) * this.sizeZ + (iz - z0), t);
             }
-            bucket.push(t);
           }
         }
       }
+    };
+    if (starts) {
+      forEachCell((cell) => { starts[cell + 1]!++; });
+      for (let cell = 0; cell < cellCount; cell++) starts[cell + 1]! += starts[cell]!;
+      const items = new Uint32Array(starts[cellCount]!);
+      const filled = starts.slice();
+      forEachCell((cell, t) => { items[filled[cell]!++] = t; });
+      this.starts = starts;
+      this.items = items;
+    } else {
+      forEachCell((cell, t) => {
+        const bucket = cells!.get(cell);
+        if (bucket) bucket.push(t);
+        else cells!.set(cell, [t]);
+      });
+      this.cells = cells;
     }
   }
 
@@ -306,45 +350,61 @@ export class SpatialMeshIndex {
     maxRadius: number,
   ): { triangle: number; distance: number; closestPoint: Vector3 } {
     const stamp = ++this.query;
-    const cx = Math.floor(point.x / CELL);
-    const cy = Math.floor(point.y / CELL);
-    const cz = Math.floor(point.z / CELL);
+    // Relative to the first occupied cell.
+    const cx = Math.floor(point.x / CELL) - this.minX;
+    const cy = Math.floor(point.y / CELL) - this.minY;
+    const cz = Math.floor(point.z / CELL) - this.minZ;
     const maxRing = Math.ceil(maxRadius / CELL);
     let best = maxRadius * maxRadius;
     let triangle = -1;
     const bestPoint = new Vector3();
+    const { sizeX, sizeY, sizeZ, starts, items, cells } = this;
 
-    for (let ring = 0; ring <= maxRing; ring++) {
-      for (let dx = -ring; dx <= ring; dx++) {
-        for (let dy = -ring; dy <= ring; dy++) {
-          for (let dz = -ring; dz <= ring; dz++) {
-            if (Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) !== ring) continue;
-            const bucket = this.cells.get(cellKey(cx + dx, cy + dy, cz + dz));
-            if (!bucket) continue;
-            for (const t of bucket) {
-              if (this.stamps[t] === stamp) continue;
-              this.stamps[t] = stamp;
-              const ia = (this.triangles[t * 3] ?? 0) * 3;
-              const ib = (this.triangles[t * 3 + 1] ?? 0) * 3;
-              const ic = (this.triangles[t * 3 + 2] ?? 0) * 3;
-              const distSq = closestPointOnTriangle(
-                this.positions,
-                ia,
-                ib,
-                ic,
-                point,
-                this.scratch,
-                this.scratchBary,
-              );
-              if (distSq < best) {
-                best = distSq;
-                triangle = t;
-                bary[0] = this.scratchBary[0];
-                bary[1] = this.scratchBary[1];
-                bary[2] = this.scratchBary[2];
-                bestPoint.copy(this.scratch);
-              }
-            }
+    const scan = (cell: number): void => {
+      const bucket = starts ? items! : cells?.get(cell);
+      if (!bucket) return;
+      const end = starts ? starts[cell + 1]! : bucket.length;
+      for (let k = starts ? starts[cell]! : 0; k < end; k++) {
+        const t = bucket[k]!;
+        if (this.stamps[t] === stamp) continue;
+        this.stamps[t] = stamp;
+        const distSq = closestPointOnTriangle(
+          this.positions,
+          this.triangles[t * 3]! * 3,
+          this.triangles[t * 3 + 1]! * 3,
+          this.triangles[t * 3 + 2]! * 3,
+          point,
+          this.scratch,
+          this.scratchBary,
+        );
+        if (distSq < best) {
+          best = distSq;
+          triangle = t;
+          bary[0] = this.scratchBary[0];
+          bary[1] = this.scratchBary[1];
+          bary[2] = this.scratchBary[2];
+          bestPoint.copy(this.scratch);
+        }
+      }
+    };
+
+    // Rings short of the occupied cells hold nothing.
+    const firstRing = Math.max(0, -cx, cx - sizeX + 1, -cy, cy - sizeY + 1, -cz, cz - sizeZ + 1);
+    for (let ring = firstRing; ring <= maxRing; ring++) {
+      const xEnd = Math.min(ring, sizeX - 1 - cx);
+      const yEnd = Math.min(ring, sizeY - 1 - cy);
+      const zEnd = Math.min(ring, sizeZ - 1 - cz);
+      const zStart = Math.max(-ring, -cz);
+      for (let dx = Math.max(-ring, -cx); dx <= xEnd; dx++) {
+        const faceX = dx === -ring || dx === ring;
+        for (let dy = Math.max(-ring, -cy); dy <= yEnd; dy++) {
+          const row = ((cx + dx) * sizeY + (cy + dy)) * sizeZ + cz;
+          if (faceX || dy === -ring || dy === ring) {
+            for (let dz = zStart; dz <= zEnd; dz++) scan(row + dz);
+          } else {
+            // Inside the shell only its two ends belong to this ring.
+            if (-ring >= zStart) scan(row - ring);
+            if (ring <= zEnd) scan(row + ring);
           }
         }
       }
@@ -395,11 +455,17 @@ export class SpatialMeshIndex {
 
     for (let s = 0; s <= steps; s++) {
       sample.copy(origin).addScaledVector(direction, (s / steps) * maxDistance);
-      const bucket = this.cells.get(
-        cellKey(Math.floor(sample.x / CELL), Math.floor(sample.y / CELL), Math.floor(sample.z / CELL)),
-      );
+      const ix = Math.floor(sample.x / CELL) - this.minX;
+      const iy = Math.floor(sample.y / CELL) - this.minY;
+      const iz = Math.floor(sample.z / CELL) - this.minZ;
+      if (ix < 0 || iy < 0 || iz < 0 || ix >= this.sizeX || iy >= this.sizeY || iz >= this.sizeZ) continue;
+      const cell = (ix * this.sizeY + iy) * this.sizeZ + iz;
+      const starts = this.starts;
+      const bucket = starts ? this.items! : this.cells?.get(cell);
       if (!bucket) continue;
-      for (const t of bucket) {
+      const end = starts ? starts[cell + 1]! : bucket.length;
+      for (let k = starts ? starts[cell]! : 0; k < end; k++) {
+        const t = bucket[k]!;
         if (this.stamps[t] === stamp) continue;
         this.stamps[t] = stamp;
         this.triangleNormal(t, centerBary, triNormal);
@@ -412,12 +478,27 @@ export class SpatialMeshIndex {
   }
 }
 
-/** Builds welded neighbour lists (CSR) so smoothing never splits UV seams. */
+/** The last neighbour lists of a mesh, good for as long as its shape and faces are the same. */
+const adjacencies = new WeakMap<object, { version: unknown; index: unknown; indexVersion: unknown; adjacency: WeldedAdjacency }>();
+
+/** Builds welded neighbour lists (CSR) so smoothing never splits UV seams. Treat the result as read only. */
 export function weldedAdjacency(mesh: SkinnedMesh): WeldedAdjacency {
   const position = mesh.geometry.getAttribute('position');
   if (!position) {
     return { weld: new Int32Array(0), offsets: new Int32Array(1), neighbours: new Int32Array(0) };
   }
+  const { version } = position as BufferAttribute;
+  const faces = mesh.geometry.index;
+  const known = adjacencies.get(position);
+  if (known && known.version === version && known.index === faces && known.indexVersion === faces?.version) {
+    return known.adjacency;
+  }
+  const adjacency = buildWeldedAdjacency(mesh, position);
+  adjacencies.set(position, { version, index: faces, indexVersion: faces?.version, adjacency });
+  return adjacency;
+}
+
+function buildWeldedAdjacency(mesh: SkinnedMesh, position: BufferAttribute | InterleavedBufferAttribute): WeldedAdjacency {
   const count = position.count;
   const weld = new Int32Array(count);
   const seen = new Map<string, number>();

@@ -24,6 +24,8 @@ export interface EquippedAvatarItem {
   readonly root: Object3D;
   readonly appearance: Record<string, AvatarAppearanceValue>;
   readonly transform?: SerializableTransform;
+  /** Worn, but out of sight under something else (see `setConcealed`). */
+  readonly concealed?: boolean;
 }
 
 interface InternalEquippedAvatarItem extends EquippedAvatarItem {
@@ -31,6 +33,7 @@ interface InternalEquippedAvatarItem extends EquippedAvatarItem {
   scope: string;
   fitPivot?: Vector3;
   transform?: SerializableTransform;
+  concealed?: boolean;
 }
 
 export interface EquipOptions {
@@ -170,6 +173,26 @@ export class EquipmentController {
     }
     entry.transform = transform === undefined ? undefined : parseSocketTransform(transform);
     this.attachSocketItem(entry.definition.render, entry.root, entry.transform, entry.fitPivot);
+  }
+
+  /**
+   * Take these worn items out of sight, because something worn over them hides them, and show all
+   * others. A concealed item stays part of the look; it covers no body region and no other layer.
+   * Returns whether any item changed.
+   */
+  setConcealed(instanceIds: Iterable<string>): boolean {
+    this.assertActive();
+    const concealed = new Set(instanceIds);
+    let changed = false;
+    for (const entry of this.equipped.values()) {
+      const next = concealed.has(entry.instanceId);
+      if ((entry.concealed ?? false) === next) continue;
+      entry.concealed = next;
+      entry.root.visible = !next;
+      changed = true;
+    }
+    if (changed) this.recomputeVisibility();
+    return changed;
   }
 
   serialize(): EquippedAvatarItemState[] {
@@ -409,6 +432,7 @@ export class EquipmentController {
     const bodyRegions = new Set<string>();
     const surfaces = new Set<string>();
     for (const entry of this.equipped.values()) {
+      if (entry.concealed) continue;
       for (const region of entry.definition.coversBody ?? []) bodyRegions.add(region);
       for (const surface of entry.definition.occludes ?? []) surfaces.add(surface);
     }

@@ -28,6 +28,7 @@ import {
 } from '../dist/index.js';
 import {
   SpatialMeshIndex,
+  closestPointOnTriangle,
   evaluateMeshBindPositions,
 } from '../dist/layering/index.js';
 
@@ -519,4 +520,69 @@ test('computeLayerCoverage erodes inner garment coverage by 1 ring at the outer 
   }
   assert.ok(coveredLow > 0, 'deep interior sock vertices inside boot are marked covered');
   assert.equal(coveredAtCollar, 0, 'sock ring right at/above boot collar is eroded uncovered to prevent collar gaps');
+});
+
+test('solveGarmentLayers re-solves only when the body, a worn layer or the settings changed', async () => {
+  const body = createCylinderMesh({ name: 'AvatarBody', radius: 0.1, morphTargetNames: ['Heavy'] });
+  const shirt = createCylinderMesh({ name: 'Shirt', radius: 0.104 });
+  const jacket = createCylinderMesh({ name: 'Jacket', radius: 0.106 });
+  const runtime = setupLayerTestRuntime({
+    'test:asset/body': body, 'test:asset/shirt': shirt, 'test:asset/jacket': jacket,
+    'test:asset/trousers': createCylinderMesh({}), 'test:asset/boots': createCylinderMesh({}),
+  });
+  const avatar = await runtime.create({ family: { id: 'test:family/layered', version: '1.0.0' } });
+  await avatar.equipment.equip({ id: 'test:item/shirt', version: '1.0.0' });
+  await avatar.equipment.equip({ id: 'test:item/jacket', version: '1.0.0' });
+
+  const first = solveGarmentLayers(avatar);
+  const targets = shirt.mesh.geometry.morphAttributes.position.slice();
+  assert.equal(solveGarmentLayers(avatar), first);
+  assert.deepEqual(shirt.mesh.geometry.morphAttributes.position, targets, 'an unchanged solve rebuilds nothing');
+
+  const solved = [first];
+  const changed = (what) => {
+    const result = solveGarmentLayers(avatar);
+    assert.ok(!solved.includes(result), `${what} must solve again`);
+    solved.push(result);
+    assert.equal(solveGarmentLayers(avatar), result);
+  };
+  body.mesh.morphTargetInfluences[body.mesh.morphTargetDictionary.Heavy] = 1;
+  changed('a new body shape');
+  shirt.mesh.geometry.getAttribute('position').needsUpdate = true;
+  changed('moved cloth');
+  shirt.mesh.geometry.getAttribute(LAYER_COVERAGE_ATTRIBUTE).array.fill(1);
+  shirt.mesh.geometry.getAttribute(LAYER_COVERAGE_ATTRIBUTE).needsUpdate = true;
+  changed('coverage written by something else');
+  jacket.mesh.visible = false;
+  changed('a hidden layer');
+  jacket.mesh.visible = true;
+  changed('a layer shown again');
+  writeLayeringState(avatar, { tuckTop: 'tucked' });
+  changed('a setting');
+  await avatar.equipment.unequipChannel('upper.outer');
+  changed('a removed layer');
+});
+
+test('SpatialMeshIndex finds the same nearest triangle as a full search, from near, far and outside its bounds', () => {
+  const { mesh } = createCylinderMesh({ radius: 0.1, radialSegments: 24, heightSegments: 9 });
+  const index = SpatialMeshIndex.fromSkinnedMesh(mesh);
+  const everything = new SpatialMeshIndex(index.positions, index.triangles);
+  const bary = [0, 0, 0];
+  const point = new Vector3();
+  const a = new Vector3();
+  let seed = 7;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 400; i++) {
+    point.set((random() - 0.5) * 0.5, 0.6 + random(), (random() - 0.5) * 0.5);
+    const hit = index.closest(point, bary, 0.12);
+    // A full search: every triangle on its own.
+    let best = Infinity;
+    for (let t = 0; t < index.triangleCount; t++) {
+      const d = closestPointOnTriangle(everything.positions, index.triangles[t * 3] * 3, index.triangles[t * 3 + 1] * 3, index.triangles[t * 3 + 2] * 3, point, a, [0, 0, 0]);
+      best = Math.min(best, d);
+    }
+    best = Math.sqrt(best);
+    if (best < 0.12) assert.ok(hit.triangle >= 0 && Math.abs(hit.distance - best) < 1e-9, `point ${i}: ${hit.distance} instead of ${best}`);
+    else assert.equal(hit.triangle, -1);
+  }
 });

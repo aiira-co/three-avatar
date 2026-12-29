@@ -192,6 +192,7 @@ function collectGarmentSkinnedMeshes(
   requireOpaque = true,
 ): SkinnedMesh[] {
   const meshes: SkinnedMesh[] = [];
+  if (item.concealed) return meshes;
   item.root.traverse((object) => {
     const mesh = object as SkinnedMesh;
     if (!mesh.isSkinnedMesh || !mesh.visible) return;
@@ -628,18 +629,83 @@ function applyTuckCuffs(
   return changed;
 }
 
+interface SolvedLayers {
+  readonly tokens: readonly unknown[];
+  readonly result: SolveGarmentLayersResult;
+}
+
+/** What each avatar's layers were last solved for, so an edit that changes none of them costs nothing. */
+const solvedLayers = new WeakMap<AvatarInstance, SolvedLayers>();
+
+/**
+ * Everything a solve reads and leaves behind. A garment counts by the identity and version of its buffers;
+ * the body by its shape, without the head and hands, which clothes never cover: a blink is not a new body.
+ */
+function layerTokens(avatar: AvatarInstance, state: AvatarLayeringState): unknown[] {
+  const body = avatar.bodyMesh;
+  const bodyRootBone = body.skeleton.bones[0];
+  const buffer = (attribute: unknown): unknown[] => [attribute, (attribute as BufferAttribute | undefined)?.version];
+  const tokens: unknown[] = [JSON.stringify(state), body.geometry, ...buffer(body.geometry.getAttribute(LAYER_COVERAGE_ATTRIBUTE))];
+
+  const exposed = exposedBodyVertices(body);
+  const positions = new Uint32Array(evaluateMeshBindPositions(body, nonLayerMorph).buffer);
+  let hash = 2166136261;
+  for (let i = 0; i < exposed.length; i++) {
+    if (exposed[i]) continue;
+    for (let k = i * 3; k < i * 3 + 3; k++) hash = Math.imul(hash ^ (positions[k] ?? 0), 16777619);
+  }
+  tokens.push(hash);
+
+  for (const entry of avatar.equipment.list()) {
+    const { definition } = entry;
+    if (definition.render.type !== 'skinned' || !hidesInnerSurfaces(definition.occupies)) continue;
+    tokens.push(definition, entry.instanceId);
+    for (const mesh of collectGarmentSkinnedMeshes(entry, bodyRootBone, false)) {
+      const { geometry } = mesh;
+      tokens.push(
+        mesh,
+        isOpaqueMaterial(mesh.material),
+        mesh.bindMatrix.elements.join(),
+        ...buffer(geometry.index),
+        ...buffer(geometry.getAttribute('position')),
+        ...buffer(geometry.getAttribute('normal')),
+        ...buffer(geometry.getAttribute(LAYER_COVERAGE_ATTRIBUTE)),
+      );
+      for (const [i, target] of (geometry.morphAttributes['position'] ?? []).entries()) {
+        tokens.push(...buffer(target), mesh.morphTargetInfluences?.[i]);
+      }
+    }
+  }
+  return tokens;
+}
+
 /**
  * Resolves layered garment stacking automatically:
  * 1. Handles top-into-waistband and cuff-into-boot tucks.
  * 2. Compresses inner garments (`layer.compress`, clamped above skin clearance) where outer layers press in.
  * 3. Expands outer garments (`layer.clear`, smoothed) to guarantee `5mm` separation over inner layers.
  * 4. Updates per-vertex `avatarCovered` on the body and inner garments.
+ *
+ * Returns the last result right away while neither the body, the worn layers nor the settings changed.
  */
 export function solveGarmentLayers(
   avatar: AvatarInstance,
   state?: AvatarLayeringState,
 ): SolveGarmentLayersResult {
   const effectiveState = state ?? readLayeringState(avatar);
+  const known = solvedLayers.get(avatar);
+  if (known) {
+    const tokens = layerTokens(avatar, effectiveState);
+    if (tokens.length === known.tokens.length && tokens.every((token, i) => Object.is(token, known.tokens[i]))) {
+      return known.result;
+    }
+  }
+  const result = solveLayers(avatar, effectiveState);
+  solvedLayers.set(avatar, { tokens: layerTokens(avatar, effectiveState), result });
+  return result;
+}
+
+function solveLayers(avatar: AvatarInstance, effectiveState: AvatarLayeringState): SolveGarmentLayersResult {
   const bodyRootBone = avatar.bodyMesh.skeleton.bones[0];
 
   const entries = avatar.equipment

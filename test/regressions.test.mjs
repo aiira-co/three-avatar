@@ -9,11 +9,13 @@ import {
   Mesh,
   MeshStandardMaterial,
   Object3D,
+  Quaternion,
   Skeleton,
   SkinnedMesh,
   Uint16BufferAttribute,
+  Vector3,
 } from 'three';
-import { AvatarAssetRegistry, AvatarRuntime, BodyVisibilityController } from '../dist/index.js';
+import { AvatarAssetRegistry, AvatarRig, AvatarRuntime, AvatarSocketController, BodyVisibilityController } from '../dist/index.js';
 
 const refs = {
   rig: { id: 'test:rig/two-bone', version: '1.0.0' },
@@ -526,6 +528,38 @@ test('morph channels only an equipped item defines restore with that item', asyn
   assert.deepEqual(issues, []);
   assert.equal(tolerant.getResidualState(), undefined);
   tolerant.dispose();
+});
+
+test('a socket measured from the body carries what was modelled around the body, and follows its bone', () => {
+  const root = new Group();
+  root.position.set(3, 0, 1);
+  const hips = new Bone();
+  hips.name = 'hips';
+  hips.position.set(0, 1, 0);
+  hips.rotation.set(0.4, 0.2, 0);
+  const chest = new Bone();
+  chest.name = 'chest';
+  chest.position.set(0, 0.4, 0.05);
+  chest.rotation.set(-0.3, 0, 0.1);
+  hips.add(chest);
+  root.add(hips);
+  const skeleton = new Skeleton([hips, chest]);
+  const rig = new AvatarRig(root, skeleton, {
+    id: 'test:rig/chest', version: '1.0.0', upAxis: '+Y', forwardAxis: '+Z', handedness: 'right',
+    unitsPerMeter: 1, referencePose: 'A', rootMotionBone: 'hips',
+    bones: [{ id: 'hips', aliases: [], required: true }, { id: 'chest', aliases: [], required: true }],
+  });
+  const sockets = new AvatarSocketController(rig, [{ id: 'torso', bone: 'chest', space: 'body', position: [0, 0.1, 0] }]);
+  const plate = new Object3D();
+  sockets.attach('torso', plate);
+  plate.updateWorldMatrix(true, false);
+  const at = new Vector3().setFromMatrixPosition(plate.matrixWorld);
+  assert.ok(at.distanceTo(new Vector3(3, 0.1, 1)) < 1e-6, `at ${at.toArray()}`);
+  assert.ok(Math.abs(plate.getWorldQuaternion(new Quaternion()).w - 1) < 1e-6, 'stands as it was modelled');
+
+  chest.rotation.x += 0.5;
+  plate.updateWorldMatrix(true, false);
+  assert.ok(new Vector3().setFromMatrixPosition(plate.matrixWorld).distanceTo(at) > 0.1, 'moves with the chest');
 });
 
 test('family validation rejects self-supersession and duplicate sockets', () => {

@@ -43,6 +43,11 @@ export interface SerializableTransform {
 export interface AvatarSocketDefinition extends SerializableTransform {
   id: string;
   bone: string;
+  /**
+   * What `position` and `rotation` are measured in: the bone's own frame (default), or the body's, as it
+   * stands when it loads. In the body's frame an item modelled around the body needs no offset at all.
+   */
+  space?: 'bone' | 'body';
 }
 
 export interface BodyRegionDefinition {
